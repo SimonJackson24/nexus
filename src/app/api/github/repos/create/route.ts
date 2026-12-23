@@ -2,8 +2,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createRepository, commitInitialFiles } from '@/lib/github/create-repo';
 import { requireAuth } from '@/lib/auth/middleware';
-import { query } from '@/lib/db';
-import { getGitHubAccessToken } from '@/lib/github/api-service';
 
 export async function POST(request: NextRequest) {
   const authResponse = await requireAuth(request);

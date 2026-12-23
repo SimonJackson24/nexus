@@ -4,9 +4,9 @@ import React, { useState, useEffect } from 'react';
 import {
   Brain, Sparkles, Shield, Zap, Code, BookOpen, Folder,
   MessageSquare, Users, Key, CreditCard, Check, ArrowRight,
-  ChevronRight, Star, Infinity, Layers, Link2, Target,
-  TrendingUp, Lock, Globe, Cpu, Bot, FileText, BarChart,
-  Play, Menu, X as XIcon, ExternalLink, Terminal, Search
+  ChevronRight, Star, Infinity, Layers, Target,
+  Lock, Globe, Cpu, Bot,
+  Play, Menu, X as XIcon, Search
 } from 'lucide-react';
 
 // Subscription tiers data
