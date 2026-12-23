@@ -4,7 +4,7 @@ import React, { useState, useEffect } from 'react';
 import { 
   Users, CreditCard, Activity, Settings, 
   Search, Shield, BarChart3, RefreshCw, X,
-  DollarSign, Zap, ChevronDown, CheckCircle, AlertCircle
+  DollarSign, Zap
 } from 'lucide-react';
 
 interface User {

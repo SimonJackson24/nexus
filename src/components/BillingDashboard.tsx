@@ -3,8 +3,8 @@
 import React, { useState, useEffect } from 'react';
 import {
   CreditCard, Coins, Zap, TrendingUp, Key, Plus, Trash2,
-  Download, ExternalLink, Check, X, Loader2, Settings,
-  Shield, ZapOff, Infinity, ChevronRight, AlertCircle
+  X, Loader2,
+  Shield, Infinity, AlertCircle
 } from 'lucide-react';
 
 interface ApiKey {
