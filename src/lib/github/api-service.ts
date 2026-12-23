@@ -1,6 +1,5 @@
 // GitHub API Service
 import { query } from '@/lib/db';
-import { decryptApiKey } from '../billing/api-key-service';
 
 const GITHUB_API = 'https://api.github.com';
 

@@ -1,4 +1,4 @@
-import { Chat, AgentProfile, Folder, Subtask, Message, SecurityVulnerability, SecurityScanResult } from './types';
+import { Chat, AgentProfile, Folder, Subtask, SecurityVulnerability, SecurityScanResult } from './types';
 
 // Pre-built Agent Profiles
 export const DEMO_AGENTS: AgentProfile[] = [
