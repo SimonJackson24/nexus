@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyToken, SessionPayload } from '@/lib/auth';
-import { cookies } from 'next/headers';
 
 export async function getSession(request: NextRequest): Promise<SessionPayload | null> {
   try {

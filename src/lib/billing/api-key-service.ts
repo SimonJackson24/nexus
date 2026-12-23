@@ -1,7 +1,7 @@
 // API Key Management Service
 // Handles encryption, storage, and validation of user-provided API keys
 
-import { createCipheriv, createDecipheriv, randomBytes, createHash } from 'crypto';
+import { createCipheriv, createDecipheriv, randomBytes } from 'crypto';
 
 // Configuration - In production, use environment variables
 const ENCRYPTION_KEY = process.env.API_KEY_ENCRYPTION_KEY || '32-byte-key-for-aes-256-encrypt!';

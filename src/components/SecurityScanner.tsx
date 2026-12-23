@@ -1,12 +1,12 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useRef } from 'react';
 import {
-  Shield, Scan, AlertTriangle, CheckCircle, XCircle, Clock,
-  ChevronRight, FileCode, Zap, Target, Eye, Cpu, Lock,
-  TrendingUp, Activity, Wifi, WifiOff, RefreshCw, Download
+  Shield, Scan, AlertTriangle, XCircle,
+  ChevronRight, FileCode, Zap, Target, Eye, Lock,
+  Activity, RefreshCw, Download
 } from 'lucide-react';
-import { SecurityVulnerability, SecurityScanResult, CodeFile } from '@/lib/types';
+import { SecurityVulnerability, SecurityScanResult } from '@/lib/types';
 import { DEMO_SECURITY_VULNERABILITIES, DEMO_SECURITY_SCAN, DEMO_CODE_FILES } from '@/lib/demo-data';
 
 interface SecurityScannerProps {
