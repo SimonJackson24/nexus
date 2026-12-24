@@ -4,8 +4,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
+import { register } from 'node:module';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+
+// demo-data.ts uses extensionless relative imports (e.g. './types'), which
+// Node's ESM loader cannot resolve on its own. Register the project's
+// existing resolve hook before importing the TypeScript sources.
+register('./ts-extension-hook.mjs', import.meta.url);
+
 const demoData = pathToFileURL(path.join(here, '..', 'src', 'lib', 'demo-data.ts')).href;
 const types = pathToFileURL(path.join(here, '..', 'src', 'lib', 'types.ts')).href;
 
