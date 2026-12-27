@@ -2,8 +2,7 @@ import { SignJWT, jwtVerify } from 'jose';
 import bcrypt from 'bcrypt';
 import { cookies } from 'next/headers';
 import { query } from '../db';
-import fs from 'fs';
-import path from 'path';
+import { resolveSecretKey } from '../config/secret';
 
 export interface User {
   id: string;
@@ -22,37 +21,12 @@ export interface SessionPayload {
   exp: number;
 }
 
-// Read config from file
-function getConfig(): Record<string, string> {
-  try {
-    // Support NEXUS_CONFIG_PATH environment variable
-    const configPath = process.env.NEXUS_CONFIG_PATH 
-      ? process.env.NEXUS_CONFIG_PATH
-      : path.join(process.cwd(), '.env');
-    
-    if (fs.existsSync(configPath)) {
-      const content = fs.readFileSync(configPath, 'utf8');
-      const config: Record<string, string> = {};
-      content.split('\n').forEach((line) => {
-        const [key, ...valueParts] = line.split('=');
-        if (key && valueParts.length > 0) {
-          config[key.trim()] = valueParts.join('=').trim();
-        }
-      });
-      return config;
-    }
-  } catch (error) {
-    console.error('Error reading config file:', error);
-  }
-  return {};
-}
-
-const config = getConfig();
-
-// JWT secret - must be at least 32 characters
-const JWT_SECRET = new TextEncoder().encode(
-  config.NEXUS_SECRET_KEY || process.env.NEXUS_SECRET_KEY || 'default-secret-key-change-in-production'
-);
+// JWT secret - resolved and validated by the shared secret resolver, which
+// fails closed when NEXUS_SECRET_KEY is missing, blank, too short, or an
+// obvious placeholder. There is deliberately no hardcoded fallback: a
+// hardcoded key is public (it ships in the source), so any token signed with
+// it could be forged by anyone.
+const JWT_SECRET = new TextEncoder().encode(resolveSecretKey());
 
 const JWT_EXPIRY = '7d'; // 7 days
 const SALT_ROUNDS = 12;
