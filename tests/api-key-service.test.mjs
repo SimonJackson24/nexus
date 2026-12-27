@@ -8,6 +8,10 @@ import path from 'node:path';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const apiKeyService = pathToFileURL(path.join(here, '..', 'src', 'lib', 'billing', 'api-key-service.ts')).href;
 
+// The service requires API_KEY_ENCRYPTION_KEY (no built-in fallback key).
+// Provide a test-only key before importing so the encryption tests can run.
+process.env.API_KEY_ENCRYPTION_KEY = 'test-only-key-for-aes-256-encryption!';
+
 const { encryptApiKey, decryptApiKey, maskApiKey } = await import(apiKeyService);
 
 test('encryptApiKey produces the iv:authTag:ciphertext format', () => {
@@ -63,4 +67,20 @@ test('maskApiKey fully masks keys of 4 characters or fewer', () => {
 
 test('maskApiKey returns a fixed mask for undecryptable input', () => {
   assert.equal(maskApiKey('garbage-input'), '••••••••');
+});
+
+test('encryption fails closed when API_KEY_ENCRYPTION_KEY is not set', () => {
+  const saved = process.env.API_KEY_ENCRYPTION_KEY;
+  delete process.env.API_KEY_ENCRYPTION_KEY;
+  try {
+    // Without the env var there must be no built-in fallback key:
+    // encrypting and decrypting must throw instead of using a public key.
+    assert.throws(() => encryptApiKey('sk-test-1234567890abcd'), /API_KEY_ENCRYPTION_KEY/);
+    assert.throws(
+      () => decryptApiKey('00000000000000000000000000000000:00000000000000000000000000000000:00'),
+      /API_KEY_ENCRYPTION_KEY/
+    );
+  } finally {
+    process.env.API_KEY_ENCRYPTION_KEY = saved;
+  }
 });

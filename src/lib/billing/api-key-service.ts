@@ -3,14 +3,26 @@
 
 import { createCipheriv, createDecipheriv, randomBytes } from 'crypto';
 
-// Configuration - In production, use environment variables
-const ENCRYPTION_KEY = process.env.API_KEY_ENCRYPTION_KEY || '32-byte-key-for-aes-256-encrypt!';
+// Configuration - the encryption key must be provided via the environment.
+// There is deliberately no built-in fallback: a hardcoded key is public
+// (it ships in the source), so anything encrypted with it could be decrypted
+// by anyone. If the key is missing, encryption/decryption fails closed.
 const ALGORITHM = 'aes-256-gcm';
+
+function getEncryptionKey(): Buffer {
+  const key = process.env.API_KEY_ENCRYPTION_KEY;
+  if (!key) {
+    throw new Error(
+      'API_KEY_ENCRYPTION_KEY environment variable is not set; refusing to encrypt or decrypt API keys without it'
+    );
+  }
+  return Buffer.from(key.padEnd(32).slice(0, 32));
+}
 
 // Encrypt an API key
 export function encryptApiKey(plainKey: string): string {
   const iv = randomBytes(16);
-  const cipher = createCipheriv(ALGORITHM, Buffer.from(ENCRYPTION_KEY.padEnd(32).slice(0, 32)), iv);
+  const cipher = createCipheriv(ALGORITHM, getEncryptionKey(), iv);
   
   let encrypted = cipher.update(plainKey, 'utf8', 'hex');
   encrypted += cipher.final('hex');
@@ -32,7 +44,7 @@ export function decryptApiKey(encryptedKey: string): string {
   const authTag = Buffer.from(parts[1], 'hex');
   const encrypted = parts[2];
   
-  const decipher = createDecipheriv(ALGORITHM, Buffer.from(ENCRYPTION_KEY.padEnd(32).slice(0, 32)), iv);
+  const decipher = createDecipheriv(ALGORITHM, getEncryptionKey(), iv);
   decipher.setAuthTag(authTag);
   
   let decrypted = decipher.update(encrypted, 'hex', 'utf8');
