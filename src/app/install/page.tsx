@@ -8,6 +8,12 @@ export default function InstallPage() {
   const [step, setStep] = useState(1);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  // Restored declarations: commit de317f1 removed these useState lines but
+  // left their usages (setInstallComplete below, the installComplete panel,
+  // and envConfig in it), so the file did not type-check. The save-config
+  // API no longer returns an envConfig value, so only the getter is needed.
+  const [envConfig] = useState('');
+  const [installComplete, setInstallComplete] = useState(false);
   
   const [formData, setFormData] = useState({
     // Database

@@ -1,5 +1,16 @@
 import type { Metadata, Viewport } from 'next'
 import './globals.css'
+import { validateEnvOnBoot } from '@/lib/config/env'
+
+// Fail fast at boot: validate NEXUS_SECRET_KEY (and any other required
+// environment) when the server module graph loads, instead of letting a
+// misconfiguration surface on the first auth call. Throws with a message
+// naming NEXUS_SECRET_KEY when it is missing or invalid. Skipped during
+// `next build`: prerendering does not need the secret and the Docker
+// builder stage does not set it.
+if (process.env.NEXT_PHASE !== 'phase-production-build') {
+  validateEnvOnBoot()
+}
 
 export const viewport: Viewport = {
   width: 'device-width',

@@ -62,6 +62,11 @@ npm run dev
 
 Visit `http://localhost:3000` to start chatting.
 
+`NEXUS_SECRET_KEY` is required: the app validates it at boot and fails fast
+with a clear error if it is missing, blank, or shorter than 32 characters.
+Generate one with `openssl rand -base64 32`. See `.env.example` for the full
+template.
+
 ## 🏗️ Architecture
 
 ```
