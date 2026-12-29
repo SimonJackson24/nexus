@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { requireAuth } from '@/lib/auth/middleware';
+import { requireAuth, getSession } from '@/lib/auth/middleware';
 import { query } from '@/lib/db';
 
 // GET /api/folder - List user's folders
@@ -7,7 +7,17 @@ export async function GET(request: NextRequest) {
   const authResponse = await requireAuth(request);
   if (authResponse) return authResponse;
 
-  const userId = request.headers.get('x-user-id');
+  // Take the acting user from the verified session token rather than from a
+  // client-supplied x-user-id header, so a caller cannot read another
+  // user's folders by changing that header.
+  const session = await getSession(request);
+  if (!session) {
+    return NextResponse.json(
+      { error: 'Authentication required' },
+      { status: 401 }
+    );
+  }
+  const userId = session.userId;
 
   try {
     const result = await query(
@@ -30,11 +40,36 @@ export async function POST(request: NextRequest) {
   const authResponse = await requireAuth(request);
   if (authResponse) return authResponse;
 
-  const userId = request.headers.get('x-user-id');
+  // Owner comes from the verified session, not the client-supplied header.
+  const session = await getSession(request);
+  if (!session) {
+    return NextResponse.json(
+      { error: 'Authentication required' },
+      { status: 401 }
+    );
+  }
+  const userId = session.userId;
 
   try {
     const body = await request.json();
     const { name, icon, color, parent_id } = body;
+
+    // A supplied parent_id must belong to the same user.
+    if (parent_id) {
+      const parentResult = await query(
+        `SELECT user_id FROM folders WHERE id = $1`,
+        [parent_id]
+      );
+      if (
+        parentResult.rows.length === 0 ||
+        parentResult.rows[0].user_id !== userId
+      ) {
+        return NextResponse.json(
+          { error: 'Parent folder not found or forbidden' },
+          { status: 404 }
+        );
+      }
+    }
 
     // Get max sort_order
     const lastResult = await query(
@@ -66,7 +101,15 @@ export async function PATCH(request: NextRequest) {
   const authResponse = await requireAuth(request);
   if (authResponse) return authResponse;
 
-  const userId = request.headers.get('x-user-id');
+  // Ownership is compared against the verified session, not the header.
+  const session = await getSession(request);
+  if (!session) {
+    return NextResponse.json(
+      { error: 'Authentication required' },
+      { status: 401 }
+    );
+  }
+  const userId = session.userId;
 
   try {
     const body = await request.json();
@@ -107,7 +150,15 @@ export async function DELETE(request: NextRequest) {
   const authResponse = await requireAuth(request);
   if (authResponse) return authResponse;
 
-  const userId = request.headers.get('x-user-id');
+  // Ownership is compared against the verified session, not the header.
+  const session = await getSession(request);
+  if (!session) {
+    return NextResponse.json(
+      { error: 'Authentication required' },
+      { status: 401 }
+    );
+  }
+  const userId = session.userId;
   const { searchParams } = new URL(request.url);
   const id = searchParams.get('id');
 
