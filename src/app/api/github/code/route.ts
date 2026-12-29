@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { requireAuth } from '@/lib/auth/middleware';
+import { requireAuth, getSession } from '@/lib/auth/middleware';
 import {
   listBranches,
   getBranch,
@@ -21,7 +21,17 @@ export async function GET(request: NextRequest) {
   const authResponse = await requireAuth(request);
   if (authResponse) return authResponse;
 
-  const userId = request.headers.get('x-user-id');
+  // Take the acting user from the verified session token rather than from a
+  // client-supplied x-user-id header, so a caller cannot read another user's
+  // pending changes or act on their GitHub connection by changing that header.
+  const session = await getSession(request);
+  if (!session) {
+    return NextResponse.json(
+      { error: 'Authentication required' },
+      { status: 401 }
+    );
+  }
+  const userId = session.userId;
 
   try {
     const searchParams = request.nextUrl.searchParams;
@@ -92,7 +102,18 @@ export async function POST(request: NextRequest) {
   const authResponse = await requireAuth(request);
   if (authResponse) return authResponse;
 
-  const userId = request.headers.get('x-user-id');
+  // Take the acting user from the verified session token rather than from a
+  // client-supplied x-user-id header, so an authenticated user cannot create
+  // branches, write/delete files or insert pending changes under another
+  // user's identity by changing that header.
+  const session = await getSession(request);
+  if (!session) {
+    return NextResponse.json(
+      { error: 'Authentication required' },
+      { status: 401 }
+    );
+  }
+  const userId = session.userId;
 
   try {
     const body = await request.json();
@@ -276,7 +297,17 @@ export async function PATCH(request: NextRequest) {
   const authResponse = await requireAuth(request);
   if (authResponse) return authResponse;
 
-  const userId = request.headers.get('x-user-id');
+  // Resolve the acting user from the verified session token rather than from
+  // a client-supplied x-user-id header, so the ownership check below cannot
+  // be bypassed by claiming another user's id.
+  const session = await getSession(request);
+  if (!session) {
+    return NextResponse.json(
+      { error: 'Authentication required' },
+      { status: 401 }
+    );
+  }
+  const userId = session.userId;
 
   try {
     const body = await request.json();
