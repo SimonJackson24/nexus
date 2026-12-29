@@ -2,6 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
 
+// Advisory lock key that serialises admin creation, so two concurrent
+// first-run requests cannot both observe "no admin yet" and both insert.
+const ADMIN_SETUP_LOCK_KEY = 728374615;
+
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
@@ -13,6 +17,16 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
+
+    // This endpoint mints administrators, so it must not be open to anyone.
+    // While no admin exists it is the one-time install step and may run
+    // anonymously (the install wizard has no session yet). Once an admin
+    // exists, only a caller with a verified admin session may add another,
+    // so an attacker cannot re-run setup to mint administrators.
+    // The session comes from the signed nexus_token cookie via the project's
+    // own sign-in check, never from a client-supplied header.
+    const { getSession } = await import('@/lib/auth/middleware');
+    const session = await getSession(request);
 
     // Get DB config from environment
     const configPath = process.env.NEXUS_CONFIG_PATH 
@@ -49,15 +63,54 @@ export async function POST(request: NextRequest) {
     // Hash password and create admin user
     const { hashPassword } = await import('@/lib/auth');
     const hashedPassword = await hashPassword(password);
-    
-    const result = await pool.query(
-      `INSERT INTO users (email, password_hash, display_name, is_admin)
-       VALUES ($1, $2, $3, TRUE)
-       RETURNING id, email, display_name, is_admin, created_at`,
-      [email.toLowerCase(), hashedPassword, displayName || 'Admin']
-    );
 
-    await pool.end();
+    // The existence check and the insert run in one transaction holding an
+    // advisory lock, so the first-run lock cannot be raced.
+    const client = await pool.connect();
+    let result;
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock($1)', [
+        ADMIN_SETUP_LOCK_KEY,
+      ]);
+
+      const existing = await client.query(
+        'SELECT id FROM users WHERE is_admin = TRUE LIMIT 1'
+      );
+
+      if (existing.rows.length > 0) {
+        // An admin already exists: this is no longer the first run.
+        if (!session) {
+          await client.query('ROLLBACK');
+          return NextResponse.json(
+            { error: 'Authentication required' },
+            { status: 401 }
+          );
+        }
+        if (!session.isAdmin) {
+          await client.query('ROLLBACK');
+          return NextResponse.json(
+            { error: 'Admin access required' },
+            { status: 403 }
+          );
+        }
+      }
+
+      result = await client.query(
+        `INSERT INTO users (email, password_hash, display_name, is_admin)
+         VALUES ($1, $2, $3, TRUE)
+         RETURNING id, email, display_name, is_admin, created_at`,
+        [email.toLowerCase(), hashedPassword, displayName || 'Admin']
+      );
+
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+      await pool.end();
+    }
 
     return NextResponse.json({
       success: true,
