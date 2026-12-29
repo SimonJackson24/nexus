@@ -1,13 +1,50 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { requireAuth } from '@/lib/auth/middleware';
+import { requireAuth, getSession } from '@/lib/auth/middleware';
 import { query } from '@/lib/db';
+
+// Resolve the acting user from the verified session token rather than from a
+// client-supplied x-user-id header, so a caller cannot read, change or cancel
+// another user's subscription by changing that header.
+async function sessionUserId(
+  request: NextRequest
+): Promise<{ userId: string } | { error: NextResponse }> {
+  const session = await getSession(request);
+  if (!session) {
+    return {
+      error: NextResponse.json(
+        { error: 'Authentication required' },
+        { status: 401 }
+      ),
+    };
+  }
+  return { userId: session.userId };
+}
+
+// A paid tier can only be granted when a completed payment for that plan
+// exists for this user (created via /api/billing/purchase and marked
+// 'completed' by the billing webhook), so a caller cannot grant themselves a
+// paid tier and its credits without a verified billing event.
+async function hasCompletedPlanPayment(
+  userId: string,
+  tierId: string
+): Promise<boolean> {
+  const result = await query(
+    `SELECT 1 FROM payments
+     WHERE user_id = $1 AND status = 'completed' AND metadata->>'plan_id' = $2
+     LIMIT 1`,
+    [userId, tierId]
+  );
+  return result.rows.length > 0;
+}
 
 // GET /api/billing/subscription - Get user's subscription
 export async function GET(request: NextRequest) {
   const authResponse = await requireAuth(request);
   if (authResponse) return authResponse;
 
-  const userId = request.headers.get('x-user-id');
+  const identity = await sessionUserId(request);
+  if ('error' in identity) return identity.error;
+  const userId = identity.userId;
 
   try {
     // Fetch user's subscription with tier details
@@ -73,11 +110,17 @@ export async function POST(request: NextRequest) {
   const authResponse = await requireAuth(request);
   if (authResponse) return authResponse;
 
-  const userId = request.headers.get('x-user-id');
+  const identity = await sessionUserId(request);
+  if ('error' in identity) return identity.error;
+  const userId = identity.userId;
 
   try {
     const body = await request.json();
     const { tier_id, subscription_mode = 'credits' } = body;
+
+    if (!['credits', 'byok'].includes(subscription_mode)) {
+      return NextResponse.json({ error: 'Invalid subscription mode' }, { status: 400 });
+    }
 
     // Validate tier exists
     const tierResult = await query(
@@ -89,6 +132,18 @@ export async function POST(request: NextRequest) {
 
     if (!tier) {
       return NextResponse.json({ error: 'Invalid tier' }, { status: 400 });
+    }
+
+    // A paid tier requires a completed payment for this plan; the free tier
+    // needs no payment.
+    if ((tier.price_pence_monthly ?? 0) > 0) {
+      const entitled = await hasCompletedPlanPayment(userId, tier_id);
+      if (!entitled) {
+        return NextResponse.json(
+          { error: 'Payment required for this tier' },
+          { status: 402 }
+        );
+      }
     }
 
     // Check if subscription already exists
@@ -160,7 +215,9 @@ export async function PATCH(request: NextRequest) {
   const authResponse = await requireAuth(request);
   if (authResponse) return authResponse;
 
-  const userId = request.headers.get('x-user-id');
+  const identity = await sessionUserId(request);
+  if ('error' in identity) return identity.error;
+  const userId = identity.userId;
 
   try {
     const body = await request.json();
@@ -187,15 +244,26 @@ export async function PATCH(request: NextRequest) {
     let paramIndex = 3;
 
     if (tier_id) {
-      // Also update tier if provided
+      // Also update tier if provided. The tier must be active, and a paid
+      // tier requires a completed payment for this plan, so a caller cannot
+      // upgrade to a paid tier for free.
       const tierResult = await query(
-        'SELECT monthly_credits FROM subscription_tiers WHERE id = $1',
+        'SELECT monthly_credits, price_pence_monthly FROM subscription_tiers WHERE id = $1 AND is_active = true',
         [tier_id]
       );
 
       const tier = tierResult.rows[0];
 
       if (tier) {
+        if ((tier.price_pence_monthly ?? 0) > 0) {
+          const entitled = await hasCompletedPlanPayment(userId, tier_id);
+          if (!entitled) {
+            return NextResponse.json(
+              { error: 'Payment required for this tier' },
+              { status: 402 }
+            );
+          }
+        }
         updateFields.push(`tier_id = $${paramIndex++}`);
         updateValues.push(tier_id);
         // Reset credits if switching to credits mode
@@ -247,7 +315,9 @@ export async function DELETE(request: NextRequest) {
   const authResponse = await requireAuth(request);
   if (authResponse) return authResponse;
 
-  const userId = request.headers.get('x-user-id');
+  const identity = await sessionUserId(request);
+  if ('error' in identity) return identity.error;
+  const userId = identity.userId;
 
   try {
     // Cancel subscription - move to free tier
