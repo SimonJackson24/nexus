@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { requireAuth } from '@/lib/auth/middleware';
+import { requireAuth, getSession } from '@/lib/auth/middleware';
 import { query } from '@/lib/db';
 
 // POST /api/billing/purchase - Create a purchase order
@@ -7,7 +7,17 @@ export async function POST(request: NextRequest) {
   const authResponse = await requireAuth(request);
   if (authResponse) return authResponse;
 
-  const userId = request.headers.get('x-user-id');
+  // Take the paying user from the verified session token rather than from a
+  // client-supplied x-user-id header, so a caller cannot create a payment
+  // record attributed to another user by changing that header.
+  const session = await getSession(request);
+  if (!session) {
+    return NextResponse.json(
+      { error: 'Authentication required' },
+      { status: 401 }
+    );
+  }
+  const userId = session.userId;
 
   try {
     const body = await request.json();
