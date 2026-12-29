@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { requireAuth } from '@/lib/auth/middleware';
+import { requireAuth, getSession } from '@/lib/auth/middleware';
 import { query } from '@/lib/db';
 
 // GET /api/chat/[id] - Get a chat by ID
@@ -10,7 +10,17 @@ export async function GET(
   const authResponse = await requireAuth(request);
   if (authResponse) return authResponse;
 
-  const userId = request.headers.get('x-user-id');
+  // Take the acting user from the verified session token rather than from a
+  // client-supplied x-user-id header, so a caller cannot read another
+  // user's chat and its messages by changing that header.
+  const session = await getSession(request);
+  if (!session) {
+    return NextResponse.json(
+      { error: 'Authentication required' },
+      { status: 401 }
+    );
+  }
+  const userId = session.userId;
   const { id } = await params;
 
   try {
@@ -72,7 +82,18 @@ export async function DELETE(
   const authResponse = await requireAuth(request);
   if (authResponse) return authResponse;
 
-  const userId = request.headers.get('x-user-id');
+  // Compare the chat's owner against the verified session identity rather
+  // than the client-supplied x-user-id header, so a caller cannot delete
+  // another user's chat and messages by setting the victim's id in that
+  // header.
+  const session = await getSession(request);
+  if (!session) {
+    return NextResponse.json(
+      { error: 'Authentication required' },
+      { status: 401 }
+    );
+  }
+  const userId = session.userId;
   const { id } = await params;
 
   try {
