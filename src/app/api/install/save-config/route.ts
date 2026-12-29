@@ -1,6 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
+import { verifyInstallToken } from '@/lib/install-token';
+
+// Whether the one-time install token has already authorised a successful
+// anonymous write in this server process. The token is single-use: once it
+// has been consumed, further anonymous writes are rejected (a verified
+// admin session is unaffected).
+let installTokenConsumed = false;
 
 // Thrown when a user-supplied field cannot be written safely into the .env
 // file. Surfaces as a 400 rather than a 500.
@@ -73,94 +80,148 @@ function stripQuotes(value: string): string {
   return value;
 }
 
+// The single resolved path of the configuration file. The permission check
+// and the write must both use this one path, so the guard can never
+// evaluate a different file than the one it authorises overwriting: if
+// NEXUS_CONFIG_PATH points elsewhere (or is a directory), the guard would
+// otherwise see "no config yet" and allow an anonymous overwrite of the real
+// .env at the working directory.
+function resolveConfigPath(): string {
+  return process.env.NEXUS_CONFIG_PATH
+    ? process.env.NEXUS_CONFIG_PATH
+    : path.join(process.cwd(), '.env');
+}
+
 /**
  * Decide whether this caller may write the .env file.
  *
  * This endpoint writes the application's configuration (database
  * credentials, NEXUS_SECRET_KEY, API keys), so it must not be open to
- * anyone. While the install is incomplete it is the one-time install step
- * and may run anonymously (the install wizard has no session yet): that is
- * the case when no configuration file exists yet, or when one exists but no
- * admin has been created. Once an admin exists, only a caller with a
- * verified admin session may overwrite the configuration. The session comes
- * from the signed nexus_token cookie via the project's own sign-in check,
- * never from a client-supplied header.
+ * anyone. While the install is incomplete it is the one-time install step,
+ * but the anonymous path is not open merely because a configuration file is
+ * missing: it is gated behind the one-time install token generated at
+ * startup (src/lib/install-token.ts), which the operator supplies to the
+ * install step. That covers both incomplete states — no configuration file
+ * yet, and a configuration file but no admin created yet — so a caller who
+ * reaches the endpoint before an admin exists cannot plant a
+ * NEXUS_SECRET_KEY of their choosing. Once an admin exists, only a caller
+ * with a verified admin session may overwrite the configuration. The
+ * session comes from the signed nexus_token cookie via the project's own
+ * sign-in check, never from a client-supplied header.
  *
- * @returns a response to return to the caller, or null to allow the write.
+ * @returns the rejection response to return to the caller, or null to allow
+ *   the write; `usedInstallToken` is true when the write was authorised by
+ *   the one-time install token, so the caller can mark it consumed once the
+ *   write has succeeded.
  */
 async function requireInstallPermission(
   request: NextRequest
-): Promise<NextResponse | null> {
+): Promise<{ error: NextResponse | null; usedInstallToken: boolean }> {
   const { getSession } = await import('@/lib/auth/middleware');
   const session = await getSession(request);
 
-  const configPath = process.env.NEXUS_CONFIG_PATH
-    ? process.env.NEXUS_CONFIG_PATH
-    : path.join(process.cwd(), '.env');
+  const configPath = resolveConfigPath();
 
-  // No configuration file yet: this is the first run, so the wizard has no
-  // session to present and may proceed anonymously.
-  if (!fs.existsSync(configPath) || fs.lstatSync(configPath).isDirectory()) {
-    return null;
+  // A directory at the configuration path can never be written to. Reject
+  // it explicitly instead of authorising a write that would fail (or, if
+  // the guard and the write disagreed on the path, silently hit a
+  // different file).
+  if (fs.existsSync(configPath) && fs.lstatSync(configPath).isDirectory()) {
+    return {
+      error: NextResponse.json(
+        { error: 'Configuration path is a directory' },
+        { status: 500 }
+      ),
+      usedInstallToken: false,
+    };
   }
 
   // A configuration file already exists. Check the database so that a
-  // partially completed install (config written, admin not yet created) can
-  // still be finished anonymously.
-  const config = parseEnvFile(fs.readFileSync(configPath, 'utf8'));
-  const { Pool } = await import('pg');
-  const pool = new Pool({
-    host: config.DATABASE_HOST,
-    port: parseInt(config.DATABASE_PORT),
-    database: config.DATABASE_NAME,
-    user: config.DATABASE_USER,
-    password: config.DATABASE_PASSWORD,
-    connectionTimeoutMillis: 10000,
-  });
+  // partially completed install (config written, admin not yet created) is
+  // still recognised as incomplete — but the anonymous path for it is
+  // gated behind the install token like every other anonymous write.
+  if (fs.existsSync(configPath)) {
+    const config = parseEnvFile(fs.readFileSync(configPath, 'utf8'));
+    const { Pool } = await import('pg');
+    const pool = new Pool({
+      host: config.DATABASE_HOST,
+      port: parseInt(config.DATABASE_PORT),
+      database: config.DATABASE_NAME,
+      user: config.DATABASE_USER,
+      password: config.DATABASE_PASSWORD,
+      connectionTimeoutMillis: 10000,
+    });
 
-  let adminExists: boolean;
-  try {
-    const result = await pool.query(
-      'SELECT id FROM users WHERE is_admin = TRUE LIMIT 1'
-    );
-    adminExists = result.rows.length > 0;
-  } catch (error) {
-    // Fail closed: if the install state cannot be proven incomplete,
-    // require a session rather than allowing an anonymous overwrite.
-    console.warn('Could not check for an existing admin:', error);
-    adminExists = true;
-  } finally {
-    await pool.end();
+    let adminExists: boolean;
+    try {
+      const result = await pool.query(
+        'SELECT id FROM users WHERE is_admin = TRUE LIMIT 1'
+      );
+      adminExists = result.rows.length > 0;
+    } catch (error) {
+      // Fail closed: if the install state cannot be proven incomplete,
+      // require a session rather than allowing an anonymous overwrite.
+      console.warn('Could not check for an existing admin:', error);
+      adminExists = true;
+    } finally {
+      await pool.end();
+    }
+
+    if (adminExists) {
+      if (!session) {
+        return {
+          error: NextResponse.json(
+            { error: 'Authentication required' },
+            { status: 401 }
+          ),
+          usedInstallToken: false,
+        };
+      }
+
+      if (!session.isAdmin) {
+        return {
+          error: NextResponse.json(
+            { error: 'Admin access required' },
+            { status: 403 }
+          ),
+          usedInstallToken: false,
+        };
+      }
+
+      return { error: null, usedInstallToken: false };
+    }
   }
 
-  if (!adminExists) {
-    return null;
+  // The install is incomplete (no configuration file yet, or one written
+  // but no admin created yet). The wizard has no session, so this path is
+  // gated behind the one-time install token generated at startup: an
+  // attacker who can reach the endpoint but cannot read the server's
+  // startup log cannot present it. The token is single-use; once it has
+  // authorised a successful write it is consumed (see POST).
+  if (
+    installTokenConsumed ||
+    !verifyInstallToken(request.headers.get('x-install-token'))
+  ) {
+    return {
+      error: NextResponse.json(
+        { error: 'Valid install token required' },
+        { status: 401 }
+      ),
+      usedInstallToken: false,
+    };
   }
 
-  if (!session) {
-    return NextResponse.json(
-      { error: 'Authentication required' },
-      { status: 401 }
-    );
-  }
-
-  if (!session.isAdmin) {
-    return NextResponse.json(
-      { error: 'Admin access required' },
-      { status: 403 }
-    );
-  }
-
-  return null;
+  return { error: null, usedInstallToken: true };
 }
 
 export async function POST(request: NextRequest) {
   try {
     // Gate the write on the install state before anything else: an
-    // unauthenticated caller may only write while the install is incomplete.
-    const authError = await requireInstallPermission(request);
-    if (authError) {
-      return authError;
+    // unauthenticated caller may only write while the install is
+    // incomplete, and only with the one-time install token.
+    const permission = await requireInstallPermission(request);
+    if (permission.error) {
+      return permission.error;
     }
 
     const body = await request.json();
@@ -256,13 +317,21 @@ ENABLE_BILLING=${features?.enableBilling ? 'true' : 'false'}
 ENABLE_GITHUB_INTEGRATION=${features?.enableGithubIntegration ? 'true' : 'false'}
 `;
 
-    // Get the path to write the .env file
-    // We write to process.cwd() which is /app in the container
-    // The docker-compose env_file will load from .env in the site root
-    const envPath = path.join(process.cwd(), '.env');
+    // Get the path to write the .env file. This is the same single resolved
+    // path the permission check above evaluated: NEXUS_CONFIG_PATH when set,
+    // otherwise .env in process.cwd() (/app in the container), which the
+    // docker-compose env_file loads from the site root.
+    const envPath = resolveConfigPath();
     
     // Write the file
     fs.writeFileSync(envPath, envContent, 'utf8');
+
+    // The write succeeded: consume the one-time install token so it cannot
+    // authorise a second anonymous write. (Validation errors above abort
+    // before the write, so a rejected body does not burn the token.)
+    if (permission.usedInstallToken) {
+      installTokenConsumed = true;
+    }
     
     // Also set file permissions to 600 (owner read/write only)
     try {

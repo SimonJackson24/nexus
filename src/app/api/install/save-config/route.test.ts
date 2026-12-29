@@ -3,11 +3,12 @@
 //
 // The route writes the application's configuration (database credentials,
 // NEXUS_SECRET_KEY, API keys) to the .env file, so it must not be open to
-// anyone: while the install is incomplete (no config file, or a config file
-// but no admin yet) it is the one-time install step and may run
-// anonymously, but once an admin exists an anonymous caller must be
-// rejected and only a caller with a verified admin session may overwrite
-// the configuration.
+// anyone. While the install is incomplete (no config file, or a config file
+// but no admin yet) it is the one-time install step, but the anonymous path
+// is gated behind the one-time install token generated at startup
+// (src/lib/install-token.ts): an anonymous caller without a valid, unused
+// token must be rejected. Once an admin exists, only a caller with a
+// verified admin session may overwrite the configuration.
 //
 // The route also interpolates user-supplied values into the .env content,
 // so a value containing a newline must be rejected instead of injecting
@@ -37,6 +38,20 @@ const routeUrl = pathToFileURL(path.join(here, 'route.ts')).href;
 const authUrl = pathToFileURL(
   path.join(here, '..', '..', '..', '..', 'lib', 'auth', 'index.ts')
 ).href;
+const installTokenUrl = pathToFileURL(
+  path.join(here, '..', '..', '..', '..', 'lib', 'install-token.ts')
+).href;
+
+// The one-time install token generated at startup. The route module and this
+// direct import share one module instance (the resolve hook maps
+// '@/lib/install-token' to the same file), so the token the test presents is
+// the token the route verifies.
+async function getInstallToken(): Promise<string> {
+  const mod = (await import(installTokenUrl)) as {
+    getInstallToken: () => string;
+  };
+  return mod.getInstallToken();
+}
 
 let importCounter = 0;
 function loadRoute(): Promise<{
@@ -111,7 +126,8 @@ function configBody(overrides: Record<string, unknown> = {}): Record<string, unk
 
 async function postRequest(
   token: string | null,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  installToken?: string | null
 ): Promise<unknown> {
   const { NextRequest } = (await import('next/server.js')) as {
     NextRequest: new (
@@ -123,6 +139,8 @@ async function postRequest(
   if (token) headers.cookie = `nexus_token=${token}`;
   // A client-supplied header must not substitute for a session.
   headers['x-user-admin'] = 'true';
+  // The one-time install token for the anonymous install path.
+  if (installToken) headers['x-install-token'] = installToken;
   return new NextRequest('http://localhost/api/install/save-config', {
     method: 'POST',
     headers,
@@ -134,11 +152,13 @@ function readEnvFile(dir: string): string {
   return fs.readFileSync(path.join(dir, '.env'), 'utf8');
 }
 
-test('first run: an anonymous caller may write the config (install wizard)', async () => {
+test('first run: an anonymous caller with the install token may write the config (install wizard)', async () => {
   const dir = freshInstallDir(null);
   useFakeDb(false);
   const { POST } = await loadRoute();
-  const response = await POST(await postRequest(null, configBody()));
+  const response = await POST(
+    await postRequest(null, configBody(), await getInstallToken())
+  );
   assert.equal(response.status, 200);
   const body = (await response.json()) as { success: boolean };
   assert.equal(body.success, true);
@@ -197,15 +217,136 @@ test('lets a verified admin session overwrite the config', async () => {
   assert.match(readEnvFile(dir), /^DATABASE_HOST=db\.example\.com$/m);
 });
 
-test('allows an anonymous caller to finish a partial install (config but no admin)', async () => {
+test('allows an anonymous caller with the install token to finish a partial install (config but no admin)', async () => {
   const dir = freshInstallDir(
     ['DATABASE_HOST=db.example.com', 'DATABASE_PORT=5432', ''].join('\n')
   );
   useFakeDb(false);
   const { POST } = await loadRoute();
-  const response = await POST(await postRequest(null, configBody()));
+  const response = await POST(
+    await postRequest(null, configBody(), await getInstallToken())
+  );
   assert.equal(response.status, 200);
   assert.match(readEnvFile(dir), /^DATABASE_HOST=db\.example\.com$/m);
+});
+
+test('rejects an anonymous caller without an install token on first run', async () => {
+  const dir = freshInstallDir(null);
+  useFakeDb(false);
+  const { POST } = await loadRoute();
+  // Mere absence of a configuration file is not enough: the anonymous
+  // install path is gated behind the one-time install token.
+  const response = await POST(await postRequest(null, configBody()));
+  assert.equal(response.status, 401);
+  const body = (await response.json()) as { error: string };
+  assert.match(body.error, /install token/i);
+  // Nothing was written.
+  assert.equal(fs.existsSync(path.join(dir, '.env')), false);
+});
+
+test('rejects an anonymous caller without an install token when no admin exists yet', async () => {
+  const dir = freshInstallDir(
+    ['DATABASE_HOST=db.example.com', 'DATABASE_PORT=5432', ''].join('\n')
+  );
+  useFakeDb(false);
+  const { POST } = await loadRoute();
+  // A pre-admin caller must not be able to plant a NEXUS_SECRET_KEY of
+  // their choosing and later forge admin sessions.
+  const response = await POST(await postRequest(null, configBody()));
+  assert.equal(response.status, 401);
+  const body = (await response.json()) as { error: string };
+  assert.match(body.error, /install token/i);
+  // The existing configuration must not have been overwritten.
+  assert.equal(
+    readEnvFile(dir),
+    ['DATABASE_HOST=db.example.com', 'DATABASE_PORT=5432', ''].join('\n')
+  );
+});
+
+test('rejects a wrong install token', async () => {
+  freshInstallDir(null);
+  useFakeDb(false);
+  const { POST } = await loadRoute();
+  const response = await POST(
+    await postRequest(null, configBody(), 'not-the-install-token')
+  );
+  assert.equal(response.status, 401);
+  const body = (await response.json()) as { error: string };
+  assert.match(body.error, /install token/i);
+});
+
+test('the install token is single-use', async () => {
+  freshInstallDir(null);
+  useFakeDb(false);
+  const { POST } = await loadRoute();
+  const installToken = await getInstallToken();
+
+  // First anonymous write with the token succeeds...
+  const first = await POST(
+    await postRequest(null, configBody(), installToken)
+  );
+  assert.equal(first.status, 200);
+
+  // ...and the token is consumed: a second anonymous write with the same
+  // token is rejected even though the install is still incomplete.
+  const second = await POST(
+    await postRequest(null, configBody(), installToken)
+  );
+  assert.equal(second.status, 401);
+  const body = (await second.json()) as { error: string };
+  assert.match(body.error, /install token/i);
+});
+
+test('guard and write use the same resolved path: NEXUS_CONFIG_PATH elsewhere cannot expose cwd/.env', async () => {
+  const dir = freshInstallDir('SENTINEL=true\n');
+  // NEXUS_CONFIG_PATH points at a file that does not exist yet, while a real
+  // configuration sits at cwd/.env. The permission check must evaluate (and
+  // the write must target) the resolved NEXUS_CONFIG_PATH, never cwd/.env.
+  const otherConfig = path.join(dir, 'elsewhere', '.env.nexus');
+  fs.mkdirSync(path.dirname(otherConfig));
+  process.env.NEXUS_CONFIG_PATH = otherConfig;
+  useFakeDb(true);
+  try {
+    const { POST } = await loadRoute();
+    const response = await POST(
+      await postRequest(null, configBody(), await getInstallToken())
+    );
+    assert.equal(response.status, 200);
+    // The real configuration at cwd/.env must not have been overwritten.
+    assert.equal(readEnvFile(dir), 'SENTINEL=true\n');
+    // The write went to the resolved NEXUS_CONFIG_PATH instead.
+    assert.ok(fs.existsSync(otherConfig));
+    assert.match(
+      fs.readFileSync(otherConfig, 'utf8'),
+      /^DATABASE_HOST=/m
+    );
+  } finally {
+    delete process.env.NEXUS_CONFIG_PATH;
+  }
+});
+
+test('a directory at NEXUS_CONFIG_PATH is rejected explicitly and cannot overwrite cwd/.env', async () => {
+  const dir = freshInstallDir('SENTINEL=true\n');
+  // A directory at the configuration path can never be written to. The
+  // guard must reject it explicitly (not authorise a write that would
+  // fail, and never touch the real .env at cwd).
+  const dirConfig = path.join(dir, 'config-dir');
+  fs.mkdirSync(dirConfig);
+  process.env.NEXUS_CONFIG_PATH = dirConfig;
+  useFakeDb(true);
+  try {
+    const { POST } = await loadRoute();
+    const response = await POST(
+      await postRequest(null, configBody(), await getInstallToken())
+    );
+    assert.equal(response.status, 500);
+    const body = (await response.json()) as { error: string };
+    assert.match(body.error, /directory/i);
+    // The real configuration at cwd/.env must not have been overwritten.
+    assert.equal(readEnvFile(dir), 'SENTINEL=true\n');
+  } finally {
+    delete process.env.NEXUS_CONFIG_PATH;
+  }
 });
 
 test('rejects a value containing a newline instead of injecting variables', async () => {
@@ -223,7 +364,8 @@ test('rejects a value containing a newline instead of injecting variables', asyn
           user: 'nexus',
           password: 'secret\nADMIN_EMAIL=attacker@example.com\n',
         },
-      })
+      }),
+      await getInstallToken()
     )
   );
   assert.equal(response.status, 400);
@@ -241,7 +383,8 @@ test('rejects a value containing carriage returns or other control characters', 
   const response = await POST(
     await postRequest(
       null,
-      configBody({ nexusSecret: `${SECRET}\r` })
+      configBody({ nexusSecret: `${SECRET}\r` }),
+      await getInstallToken()
     )
   );
   assert.equal(response.status, 400);
@@ -265,7 +408,8 @@ test('quotes values that are not safe unquoted and keeps them readable', async (
           user: 'nexus',
           password: tricky,
         },
-      })
+      }),
+      await getInstallToken()
     )
   );
   assert.equal(response.status, 200);

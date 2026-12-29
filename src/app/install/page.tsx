@@ -36,6 +36,9 @@ export default function InstallPage() {
     
     // Nexus Secret
     nexusSecret: '',
+
+    // One-time install token (printed in the server log at startup)
+    installToken: '',
     
     // Redis
     redisHost: 'localhost',
@@ -116,7 +119,11 @@ export default function InstallPage() {
       // Generate environment config (instead of writing to file)
       const configRes = await fetch('/api/install/save-config', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          // The one-time install token gates the anonymous install step.
+          'x-install-token': formData.installToken,
+        },
         body: JSON.stringify({
           database: {
             host: formData.databaseHost,
@@ -169,7 +176,8 @@ export default function InstallPage() {
       });
 
       if (!configRes.ok) {
-        throw new Error('Failed to save configuration');
+        const data = await configRes.json().catch(() => ({}));
+        throw new Error(data.error || 'Failed to save configuration');
       }
 
       const configData = await configRes.json();
@@ -872,7 +880,22 @@ export default function InstallPage() {
 
                   <div className="border border-nexus-border rounded-xl p-4 space-y-4">
                     <h3 className="font-medium text-purple-400">Security</h3>
-                    
+
+                    <div>
+                      <label className="block text-sm font-medium text-nexus-text mb-1">
+                        Install Token *
+                        <span className="text-nexus-muted ml-2 font-normal">Printed in the server log at startup (single use)</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={formData.installToken}
+                        onChange={(e) => updateFormData('installToken', e.target.value)}
+                        placeholder="One-time install token from the server log"
+                        required
+                        className="w-full px-4 py-3 bg-nexus-dark border border-nexus-border rounded-xl focus:outline-none focus:ring-2 focus:ring-primary-500 text-white placeholder-nexus-muted font-mono text-sm"
+                      />
+                    </div>
+
                     <div>
                       <label className="block text-sm font-medium text-nexus-text mb-1">
                         Nexus Secret Key *
@@ -900,7 +923,7 @@ export default function InstallPage() {
                     </button>
                     <button
                       type="submit"
-                      disabled={loading || !formData.nexusSecret || formData.nexusSecret.length < 32}
+                      disabled={loading || !formData.nexusSecret || formData.nexusSecret.length < 32 || !formData.installToken}
                       className="flex-1 py-3 bg-gradient-to-r from-purple-600 to-blue-600 text-white rounded-xl font-medium hover:opacity-90 transition-opacity disabled:opacity-50"
                     >
                       {loading ? 'Setting up...' : 'Complete Installation'}
