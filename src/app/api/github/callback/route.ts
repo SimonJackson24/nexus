@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { encryptApiKey } from '@/lib/billing/api-key-service';
 import { getGitHubUser } from '@/lib/github/api-service';
-import { requireAuth } from '@/lib/auth/middleware';
+import { requireAuth, getSession } from '@/lib/auth/middleware';
 import { query } from '@/lib/db';
 
 // GitHub OAuth configuration
@@ -46,7 +46,18 @@ export async function POST(request: NextRequest) {
     const authResponse = await requireAuth(request);
     if (authResponse) return authResponse;
 
-    const userId = request.headers.get('x-user-id');
+    // Take the user from the verified session token rather than from a
+    // client-supplied x-user-id header, so a caller cannot link their GitHub
+    // connection (and access token) to another user's account by changing
+    // that header.
+    const session = await getSession(request);
+    if (!session) {
+      return NextResponse.json(
+        { error: 'Authentication required' },
+        { status: 401 }
+      );
+    }
+    const userId = session.userId;
     const body = await request.json();
     const { code, state } = body;
 
