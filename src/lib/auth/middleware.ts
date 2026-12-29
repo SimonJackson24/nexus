@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { verifyToken, SessionPayload } from '@/lib/auth';
+import { verifyToken } from '@/lib/auth';
+import type { SessionPayload } from '@/lib/auth';
 
 export async function getSession(request: NextRequest): Promise<SessionPayload | null> {
   try {
@@ -24,17 +25,18 @@ export async function requireAuth(request: NextRequest): Promise<NextResponse | 
     );
   }
   
-  // Add user info to request headers for downstream use
-  const requestHeaders = new Headers(request.headers);
-  requestHeaders.set('x-user-id', session.userId);
-  requestHeaders.set('x-user-email', session.email);
-  requestHeaders.set('x-user-admin', String(session.isAdmin));
+  // Establish the verified identity on the request itself so handlers read it
+  // from the session token rather than from a client-supplied x-user-id
+  // header. The previous version wrote these to a rewritten NextResponse,
+  // which never reached the handler's own request because requireAuth runs
+  // inside the handler (not in middleware), so handlers fell back to the
+  // client header. Callers guard with `if (authResponse) return authResponse`,
+  // so a successful check must return null to let the handler proceed.
+  request.headers.set('x-user-id', session.userId);
+  request.headers.set('x-user-email', session.email);
+  request.headers.set('x-user-admin', String(session.isAdmin));
   
-  return NextResponse.next({
-    request: {
-      headers: requestHeaders,
-    },
-  });
+  return null;
 }
 
 export async function requireAdmin(request: NextRequest): Promise<NextResponse | null> {
