@@ -2,22 +2,55 @@ import { NextRequest, NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
 
+// Strip matching surrounding quotes from a .env value, undoing the
+// escaping the install save-config route applies to values that are not
+// safe unquoted. Unquoted values are returned unchanged.
+function stripEnvQuotes(value: string): string {
+  if (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    const inner = value.slice(1, -1);
+    return value.startsWith('"')
+      ? inner.replace(/\\(["\\])/g, '$1')
+      : inner;
+  }
+  return value;
+}
+
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { host, port, database, user, password } = body;
+    // This route executes the full schema, so it must not be open to anyone
+    // and it must never dial a database address chosen by the caller. The
+    // connection target comes only from the server-side configuration file
+    // (the same source create-admin and save-config use), never from the
+    // request body: an unauthenticated caller cannot make the server connect
+    // to arbitrary internal hosts and ports.
+    const configPath = process.env.NEXUS_CONFIG_PATH
+      ? process.env.NEXUS_CONFIG_PATH
+      : path.join(process.cwd(), '.env');
 
-    if (!host || !port || !database || !user) {
+    // Check if config file exists and is a file (not a directory - handle Docker mount issues)
+    if (!fs.existsSync(configPath) || fs.lstatSync(configPath).isDirectory()) {
       return NextResponse.json(
-        { error: 'Database configuration is required' },
-        { status: 400 }
+        { error: 'Database not configured' },
+        { status: 500 }
       );
     }
 
-    // This route executes the full schema, so it must not be open to anyone.
-    // While the database is fresh (no users table yet) it is the one-time
-    // install step and may run anonymously (the install wizard has no
-    // session yet). Once an admin exists, only a caller with a verified
+    const configContent = fs.readFileSync(configPath, 'utf8');
+    const config: Record<string, string> = {};
+    configContent.split('\n').forEach((line) => {
+      const [key, ...valueParts] = line.split('=');
+      if (key && valueParts.length > 0) {
+        config[key.trim()] = stripEnvQuotes(valueParts.join('=').trim());
+      }
+    });
+
+    // While the configured database is fresh (no users table yet) it is the
+    // one-time install step and may run anonymously (the install wizard has
+    // no session yet). Once an admin exists, only a caller with a verified
     // admin session may re-run it, so an attacker cannot re-run setup
     // against the application database. The session comes from the signed
     // nexus_token cookie via the project's own sign-in check, never from a
@@ -27,11 +60,11 @@ export async function POST(request: NextRequest) {
 
     const { Pool } = await import('pg');
     const pool = new Pool({
-      host,
-      port,
-      database,
-      user,
-      password,
+      host: config.DATABASE_HOST,
+      port: parseInt(config.DATABASE_PORT),
+      database: config.DATABASE_NAME,
+      user: config.DATABASE_USER,
+      password: config.DATABASE_PASSWORD,
       connectionTimeoutMillis: 30000,
     });
 

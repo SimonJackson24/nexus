@@ -1,10 +1,13 @@
 // Tests for the install init-database route
 // (src/app/api/install/init-database/route.ts).
 //
-// The route executes the full schema from a request-supplied database
-// configuration, so it must not be open to anyone: while the database is
-// fresh (no users table yet) it is the one-time install step (the wizard
-// has no session yet), but once an admin exists an anonymous caller must be
+// The route executes the full schema, so it must not be open to anyone and
+// it must never dial a database address chosen by the caller: the
+// connection target comes only from the server-side configuration file
+// (NEXUS_CONFIG_PATH, the same source create-admin and save-config use),
+// never from the request body. While the configured database is fresh (no
+// users table yet) it is the one-time install step (the wizard has no
+// session yet), but once an admin exists an anonymous caller must be
 // rejected and only a caller with a verified admin session may re-run it.
 //
 // The earlier fix was rejected because a bare catch around the admin
@@ -14,13 +17,15 @@
 //
 // The route is TypeScript, so it is loaded with Node's built-in type
 // stripping; tests/install-create-admin-hook.mjs maps 'next/server' to the
-// real module, stubs 'pg' (recording every query) and 'bcrypt', and
-// resolves the '@/...' aliases.
+// real module, stubs 'pg' (recording every query and every Pool
+// configuration) and 'bcrypt', and resolves the '@/...' aliases.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 register('../../../../../tests/install-create-admin-hook.mjs', import.meta.url);
@@ -28,6 +33,25 @@ register('../../../../../tests/install-create-admin-hook.mjs', import.meta.url);
 // The auth module resolves NEXUS_SECRET_KEY at import time and fails closed.
 const SECRET = 'x7Qm2Rz9Lp4Wv8Nc1Ty6Hb3Kd5Sf0AjU';
 process.env.NEXUS_SECRET_KEY = SECRET;
+
+// The route reads its database settings from a config file.
+const configPath = path.join(
+  fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-initdb-')),
+  '.env'
+);
+fs.writeFileSync(
+  configPath,
+  [
+    'DATABASE_HOST=db.example.com',
+    'DATABASE_PORT=5432',
+    'DATABASE_NAME=nexus',
+    'DATABASE_USER=nexus',
+    'DATABASE_PASSWORD=secret',
+    '',
+  ].join('\n'),
+  'utf8'
+);
+process.env.NEXUS_CONFIG_PATH = configPath;
 
 const routeUrl = pathToFileURL(path.join(here, 'route.ts')).href;
 const authUrl = pathToFileURL(
@@ -114,12 +138,14 @@ async function postRequest(token: string | null): Promise<unknown> {
   return new NextRequest('http://localhost/api/install/init-database', {
     method: 'POST',
     headers,
+    // Attacker-chosen connection parameters: the route must ignore these
+    // and dial only the server-side configured database.
     body: JSON.stringify({
-      host: 'db.example.com',
-      port: 5432,
-      database: 'nexus',
-      user: 'nexus',
-      password: 'secret',
+      host: 'attacker-controlled.internal',
+      port: 6500,
+      database: 'victim',
+      user: 'postgres',
+      password: 'pwn',
     }),
   });
 }
@@ -219,4 +245,46 @@ test('checks the database state before executing any schema statement', async ()
   assert.ok(check >= 0, 'the route must check for an existing admin');
   assert.ok(firstSchema >= 0);
   assert.ok(check < firstSchema, 'the check must run before the schema');
+});
+
+test('dials the server-side configured database, never the request-supplied address', async () => {
+  useFakeDb('fresh');
+  (globalThis as Record<string, unknown>).__pgPoolConfigs = [];
+  const { POST } = await loadRoute();
+  const response = await POST(await postRequest(null));
+  assert.equal(response.status, 200);
+
+  const configs = (globalThis as Record<string, unknown>).__pgPoolConfigs as Array<
+    Record<string, unknown>
+  >;
+  assert.ok(configs.length > 0, 'the route must open a pool');
+  for (const config of configs) {
+    assert.equal(config.host, 'db.example.com', 'host must come from the config file');
+    assert.equal(config.port, 5432, 'port must come from the config file');
+    assert.equal(config.database, 'nexus', 'database must come from the config file');
+    assert.equal(config.user, 'nexus', 'user must come from the config file');
+    assert.equal(config.password, 'secret', 'password must come from the config file');
+  }
+});
+
+test('rejects when no server-side configuration file exists', async () => {
+  useFakeDb('fresh');
+  (globalThis as Record<string, unknown>).__pgPoolConfigs = [];
+  const previous = process.env.NEXUS_CONFIG_PATH;
+  process.env.NEXUS_CONFIG_PATH = path.join(os.tmpdir(), 'nexus-missing-config', '.env');
+  try {
+    const { POST } = await loadRoute();
+    const response = await POST(await postRequest(null));
+    assert.equal(response.status, 500);
+    const body = (await response.json()) as { error: string };
+    assert.match(body.error, /database not configured/i);
+    assert.equal(
+      ((globalThis as Record<string, unknown>).__pgPoolConfigs as unknown[]).length,
+      0,
+      'no pool may be opened without a configuration file'
+    );
+    assert.equal(schemaStatements().length, 0);
+  } finally {
+    process.env.NEXUS_CONFIG_PATH = previous;
+  }
 });
