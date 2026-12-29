@@ -8,7 +8,9 @@
 //    existence check and its insert in one transaction on a client. Every
 //    query (pool or client) is pushed onto globalThis.__pgQueries and
 //    answered by globalThis.__pgResponder when the test sets one; without a
-//    responder it fails closed.
+//    responder it fails closed. Every Pool configuration is pushed onto
+//    globalThis.__pgPoolConfigs when the test sets one, so a test can assert
+//    which address the route dialled.
 // 3) '@/...' path aliases (tsconfig paths) are resolved to the project's
 //    src/ directory, trying '<alias>.ts' then '<alias>/index.ts'.
 // 4) Everything else ('next/headers', 'bcrypt', extensionless relative
@@ -32,7 +34,10 @@ const PG_STUB =
   '  throw new Error("database is not available in tests");' +
   '}' +
   'export class Pool {' +
-  '  constructor(config) { this.config = config; }' +
+  '  constructor(config) {' +
+  '    this.config = config;' +
+  '    if (globalThis.__pgPoolConfigs) globalThis.__pgPoolConfigs.push(config);' +
+  '  }' +
   '  on() { return this; }' +
   '  async query(text, params) { return record(text, params); }' +
   '  async connect() { return new PoolClient(); }' +
