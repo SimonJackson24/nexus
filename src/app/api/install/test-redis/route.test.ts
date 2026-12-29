@@ -3,9 +3,12 @@
 //
 // The route makes the server dial an address, so it must not be open to
 // anyone: while the install is incomplete (no config file, or a config file
-// but no admin yet) it is the one-time install step and may run
-// anonymously, but once an admin exists an anonymous caller must be
-// rejected and only a caller with a verified admin session may use it.
+// but no admin yet) it is the one-time install step, but the anonymous path
+// is gated behind the one-time install token generated at startup
+// (src/lib/install-token.ts) — an anonymous caller without a valid token
+// must be rejected and never have a socket opened. Once an admin exists an
+// anonymous caller must be rejected and only a caller with a verified admin
+// session may use it.
 //
 // The route must also not dial an address the caller chose: the target is
 // the server-side configured redis host and port, so a caller cannot use
@@ -35,6 +38,20 @@ const routeUrl = pathToFileURL(path.join(here, 'route.ts')).href;
 const authUrl = pathToFileURL(
   path.join(here, '..', '..', '..', '..', 'lib', 'auth', 'index.ts')
 ).href;
+const installTokenUrl = pathToFileURL(
+  path.join(here, '..', '..', '..', '..', 'lib', 'install-token.ts')
+).href;
+
+// The one-time install token generated at startup. The route module and this
+// direct import share one module instance (the resolve hook maps
+// '@/lib/install-token' to the same file), so the token the test presents is
+// the token the route verifies.
+async function getInstallToken(): Promise<string> {
+  const mod = (await import(installTokenUrl)) as {
+    getInstallToken: () => string;
+  };
+  return mod.getInstallToken();
+}
 
 let importCounter = 0;
 function loadRoute(): Promise<{
@@ -119,7 +136,8 @@ function redisBody(overrides: Record<string, unknown> = {}): Record<string, unkn
 
 async function postRequest(
   token: string | null,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  installToken?: string | null
 ): Promise<unknown> {
   const { NextRequest } = (await import('next/server.js')) as {
     NextRequest: new (
@@ -131,6 +149,8 @@ async function postRequest(
   if (token) headers.cookie = `nexus_token=${token}`;
   // A client-supplied header must not substitute for a session.
   headers['x-user-admin'] = 'true';
+  // The one-time install token for the anonymous install path.
+  if (installToken) headers['x-install-token'] = installToken;
   return new NextRequest('http://localhost/api/install/test-redis', {
     method: 'POST',
     headers,
@@ -203,23 +223,29 @@ test('dials the configured host and port, not the ones supplied', async () => {
   assert.equal(connects[0].port, 6380);
 });
 
-test('allows an anonymous caller to finish a partial install (config but no admin)', async () => {
+test('allows an anonymous caller with the install token to finish a partial install (config but no admin)', async () => {
   freshInstallDir(CONFIGURED_ENV);
   useFakeDb(false);
   (globalThis as Record<string, unknown>).__netConnects = [];
   const { POST } = await loadRoute();
-  const response = await POST(await postRequest(null, redisBody()));
+  const response = await POST(
+    await postRequest(null, redisBody(), await getInstallToken())
+  );
   assert.equal(response.status, 200);
   assert.equal(netConnects().length, 1);
 });
 
-test('lets the install wizard test its own values on the first run', async () => {
+test('lets the install wizard test its own values on the first run with the install token', async () => {
   freshInstallDir(null);
   useFakeDb(false);
   (globalThis as Record<string, unknown>).__netConnects = [];
   const { POST } = await loadRoute();
   const response = await POST(
-    await postRequest(null, redisBody({ host: 'redis.internal', port: 6379 }))
+    await postRequest(
+      null,
+      redisBody({ host: 'redis.internal', port: 6379 }),
+      await getInstallToken()
+    )
   );
   assert.equal(response.status, 200);
 
@@ -235,7 +261,9 @@ test('defaults to localhost:6379 on the first run when no values are supplied', 
   useFakeDb(false);
   (globalThis as Record<string, unknown>).__netConnects = [];
   const { POST } = await loadRoute();
-  const response = await POST(await postRequest(null, {}));
+  const response = await POST(
+    await postRequest(null, {}, await getInstallToken())
+  );
   assert.equal(response.status, 200);
 
   const connects = netConnects();
@@ -252,7 +280,8 @@ test('rejects a supplied host that is not a hostname on the first run', async ()
   const response = await POST(
     await postRequest(
       null,
-      redisBody({ host: 'http://169.254.169.254/latest/meta-data' })
+      redisBody({ host: 'http://169.254.169.254/latest/meta-data' }),
+      await getInstallToken()
     )
   );
   assert.equal(response.status, 400);
@@ -267,10 +296,92 @@ test('rejects an out-of-range port on the first run', async () => {
   (globalThis as Record<string, unknown>).__netConnects = [];
   const { POST } = await loadRoute();
   const response = await POST(
-    await postRequest(null, redisBody({ port: 99999 }))
+    await postRequest(null, redisBody({ port: 99999 }), await getInstallToken())
   );
   assert.equal(response.status, 400);
   const body = (await response.json()) as { error: string };
   assert.match(body.error, /redis\.port/i);
   assert.equal(netConnects().length, 0);
+});
+
+test('rejects an anonymous caller without an install token on the first run', async () => {
+  freshInstallDir(null);
+  useFakeDb(false);
+  (globalThis as Record<string, unknown>).__netConnects = [];
+  const { POST } = await loadRoute();
+  const response = await POST(
+    await postRequest(
+      null,
+      redisBody({ host: 'internal.attacker.example', port: 9200 })
+    )
+  );
+  assert.equal(response.status, 401);
+  const body = (await response.json()) as { error: string };
+  assert.match(body.error, /install token/i);
+
+  // The caller's target was never dialled.
+  assert.equal(netConnects().length, 0);
+});
+
+test('rejects a wrong install token on the first run', async () => {
+  freshInstallDir(null);
+  useFakeDb(false);
+  (globalThis as Record<string, unknown>).__netConnects = [];
+  const { POST } = await loadRoute();
+  const response = await POST(
+    await postRequest(
+      null,
+      redisBody({ host: 'internal.attacker.example', port: 9200 }),
+      'not-the-install-token'
+    )
+  );
+  assert.equal(response.status, 401);
+  const body = (await response.json()) as { error: string };
+  assert.match(body.error, /install token/i);
+  assert.equal(netConnects().length, 0);
+});
+
+test('rejects an anonymous caller without an install token when no admin exists yet', async () => {
+  freshInstallDir(CONFIGURED_ENV);
+  useFakeDb(false);
+  (globalThis as Record<string, unknown>).__netConnects = [];
+  const { POST } = await loadRoute();
+  const response = await POST(
+    await postRequest(
+      null,
+      redisBody({ host: 'internal.attacker.example', port: 9200 })
+    )
+  );
+  assert.equal(response.status, 401);
+  const body = (await response.json()) as { error: string };
+  assert.match(body.error, /install token/i);
+  assert.equal(netConnects().length, 0);
+});
+
+test('the install token is single-use for the anonymous path', async () => {
+  freshInstallDir(null);
+  useFakeDb(false);
+  (globalThis as Record<string, unknown>).__netConnects = [];
+  const { POST } = await loadRoute();
+  const installToken = await getInstallToken();
+
+  // The first anonymous test with the token succeeds...
+  const first = await POST(
+    await postRequest(null, redisBody(), installToken)
+  );
+  assert.equal(first.status, 200);
+  assert.equal(netConnects().length, 1);
+
+  // ...and the token cannot authorise a second anonymous test.
+  const second = await POST(
+    await postRequest(
+      null,
+      redisBody({ host: 'internal.attacker.example', port: 9200 }),
+      installToken
+    )
+  );
+  assert.equal(second.status, 401);
+  const body = (await second.json()) as { error: string };
+  assert.match(body.error, /install token/i);
+  assert.equal(netConnects().length, 1);
 });

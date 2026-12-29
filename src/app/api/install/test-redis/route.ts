@@ -2,6 +2,13 @@ import { NextRequest, NextResponse } from 'next/server';
 import net from 'net';
 import fs from 'fs';
 import path from 'path';
+import { verifyInstallToken } from '@/lib/install-token';
+
+// Whether the one-time install token has already authorised a successful
+// anonymous connection test in this server process. The token is single-use:
+// once it has been consumed, further anonymous tests are rejected (a verified
+// admin session is unaffected).
+let installTokenConsumed = false;
 
 // Thrown when a caller-supplied redis field cannot be used as a target.
 // Surfaces as a 400 rather than a 500.
@@ -57,77 +64,106 @@ function readConfigFile(): Record<string, string> | null {
  * Decide whether this caller may make the server open a connection.
  *
  * This endpoint makes the server dial an address, so it must not be open to
- * anyone. While the install is incomplete it is the one-time install step
- * and may run anonymously (the install wizard has no session yet): that is
- * the case when no configuration file exists yet, or when one exists but no
- * admin has been created. Once an admin exists, only a caller with a
- * verified admin session may use it. The session comes from the signed
- * nexus_token cookie via the project's own sign-in check, never from a
- * client-supplied header.
+ * anyone. While the install is incomplete it is the one-time install step,
+ * but the anonymous path is not open merely because a configuration file is
+ * missing or no admin exists yet: it is gated behind the one-time install
+ * token generated at startup (src/lib/install-token.ts), which the operator
+ * supplies to the install step. That covers both incomplete states — no
+ * configuration file yet, and a configuration file but no admin created yet —
+ * so an attacker who can reach the endpoint but cannot read the server's
+ * startup log cannot make the server dial an arbitrary internal host and
+ * port. Once an admin exists, only a caller with a verified admin session
+ * may use it. The session comes from the signed nexus_token cookie via the
+ * project's own sign-in check, never from a client-supplied header.
  *
- * @returns a response to return to the caller, or null to allow the request.
+ * @returns the rejection response to return to the caller, or null to allow
+ *   the request; `usedInstallToken` is true when the request was authorised
+ *   by the one-time install token, so the caller can mark it consumed once
+ *   the connection test has succeeded.
  */
 async function requireInstallPermission(
   request: NextRequest
-): Promise<NextResponse | null> {
+): Promise<{ error: NextResponse | null; usedInstallToken: boolean }> {
   const { getSession } = await import('@/lib/auth/middleware');
   const session = await getSession(request);
 
   const config = readConfigFile();
 
-  // No configuration file yet: this is the first run, so the wizard has no
-  // session to present and may proceed anonymously.
-  if (!config) {
-    return null;
-  }
-
   // A configuration file already exists. Check the database so that a
-  // partially completed install (config written, admin not yet created) can
-  // still be finished anonymously.
-  const { Pool } = await import('pg');
-  const pool = new Pool({
-    host: config.DATABASE_HOST,
-    port: parseInt(config.DATABASE_PORT),
-    database: config.DATABASE_NAME,
-    user: config.DATABASE_USER,
-    password: config.DATABASE_PASSWORD,
-    connectionTimeoutMillis: 10000,
-  });
+  // partially completed install (config written, admin not yet created) is
+  // still recognised as incomplete — but the anonymous path for it is
+  // gated behind the install token like every other anonymous install step.
+  if (config) {
+    const { Pool } = await import('pg');
+    const pool = new Pool({
+      host: config.DATABASE_HOST,
+      port: parseInt(config.DATABASE_PORT),
+      database: config.DATABASE_NAME,
+      user: config.DATABASE_USER,
+      password: config.DATABASE_PASSWORD,
+      connectionTimeoutMillis: 10000,
+    });
 
-  let adminExists: boolean;
-  try {
-    const result = await pool.query(
-      'SELECT id FROM users WHERE is_admin = TRUE LIMIT 1'
-    );
-    adminExists = result.rows.length > 0;
-  } catch (error) {
-    // Fail closed: if the install state cannot be proven incomplete,
-    // require a session rather than allowing an anonymous caller.
-    console.warn('Could not check for an existing admin:', error);
-    adminExists = true;
-  } finally {
-    await pool.end();
+    let adminExists: boolean;
+    try {
+      const result = await pool.query(
+        'SELECT id FROM users WHERE is_admin = TRUE LIMIT 1'
+      );
+      adminExists = result.rows.length > 0;
+    } catch (error) {
+      // Fail closed: if the install state cannot be proven incomplete,
+      // require a session rather than allowing an anonymous caller.
+      console.warn('Could not check for an existing admin:', error);
+      adminExists = true;
+    } finally {
+      await pool.end();
+    }
+
+    if (adminExists) {
+      if (!session) {
+        return {
+          error: NextResponse.json(
+            { error: 'Authentication required' },
+            { status: 401 }
+          ),
+          usedInstallToken: false,
+        };
+      }
+
+      if (!session.isAdmin) {
+        return {
+          error: NextResponse.json(
+            { error: 'Admin access required' },
+            { status: 403 }
+          ),
+          usedInstallToken: false,
+        };
+      }
+
+      return { error: null, usedInstallToken: false };
+    }
   }
 
-  if (!adminExists) {
-    return null;
+  // The install is incomplete (no configuration file yet, or one written
+  // but no admin created yet). The wizard has no session, so this path is
+  // gated behind the one-time install token generated at startup: an
+  // attacker who can reach the endpoint but cannot read the server's
+  // startup log cannot present it. The token is single-use; once it has
+  // authorised a successful connection test it is consumed (see POST).
+  if (
+    installTokenConsumed ||
+    !verifyInstallToken(request.headers.get('x-install-token'))
+  ) {
+    return {
+      error: NextResponse.json(
+        { error: 'Valid install token required' },
+        { status: 401 }
+      ),
+      usedInstallToken: false,
+    };
   }
 
-  if (!session) {
-    return NextResponse.json(
-      { error: 'Authentication required' },
-      { status: 401 }
-    );
-  }
-
-  if (!session.isAdmin) {
-    return NextResponse.json(
-      { error: 'Admin access required' },
-      { status: 403 }
-    );
-  }
-
-  return null;
+  return { error: null, usedInstallToken: true };
 }
 
 // A hostname or IP literal: letters, digits, dots, underscores and hyphens.
@@ -187,10 +223,10 @@ export async function POST(request: NextRequest): Promise<Response> {
   try {
     // Gate the request on the install state before anything else: an
     // unauthenticated caller may only use this while the install is
-    // incomplete.
-    const authError = await requireInstallPermission(request);
-    if (authError) {
-      return authError;
+    // incomplete, and only with the one-time install token.
+    const permission = await requireInstallPermission(request);
+    if (permission.error) {
+      return permission.error;
     }
 
     const body = await request.json();
@@ -205,6 +241,12 @@ export async function POST(request: NextRequest): Promise<Response> {
 
       socket.on('connect', () => {
         socket.destroy();
+        // The connection test succeeded: consume the one-time install token
+        // so it cannot authorise a second anonymous test. (A failed or
+        // rejected request does not burn the token.)
+        if (permission.usedInstallToken) {
+          installTokenConsumed = true;
+        }
         resolve(NextResponse.json({ success: true }));
       });
 
