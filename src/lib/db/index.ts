@@ -2,6 +2,23 @@ import { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
 import fs from 'fs';
 import path from 'path';
 
+// Strip matching surrounding quotes from a .env value, undoing the
+// escaping the install save-config route applies to values that are not
+// safe unquoted. Unquoted values are returned unchanged.
+function stripEnvQuotes(value: string): string {
+  if (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    const inner = value.slice(1, -1);
+    return value.startsWith('"')
+      ? inner.replace(/\\(["\\])/g, '$1')
+      : inner;
+  }
+  return value;
+}
+
 // Read config from file
 function getConfig(): Record<string, string> {
   try {
@@ -18,7 +35,7 @@ function getConfig(): Record<string, string> {
       content.split('\n').forEach((line) => {
         const [key, ...valueParts] = line.split('=');
         if (key && valueParts.length > 0) {
-          config[key.trim()] = valueParts.join('=').trim();
+          config[key.trim()] = stripEnvQuotes(valueParts.join('=').trim());
         }
       });
       return config;

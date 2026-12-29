@@ -2,6 +2,23 @@ import { NextRequest, NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
 
+// Strip matching surrounding quotes from a .env value, undoing the
+// escaping the install save-config route applies to values that are not
+// safe unquoted. Unquoted values are returned unchanged.
+function stripEnvQuotes(value: string): string {
+  if (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    const inner = value.slice(1, -1);
+    return value.startsWith('"')
+      ? inner.replace(/\\(["\\])/g, '$1')
+      : inner;
+  }
+  return value;
+}
+
 // Advisory lock key that serialises admin creation, so two concurrent
 // first-run requests cannot both observe "no admin yet" and both insert.
 const ADMIN_SETUP_LOCK_KEY = 728374615;
@@ -46,7 +63,7 @@ export async function POST(request: NextRequest) {
     configContent.split('\n').forEach((line) => {
       const [key, ...valueParts] = line.split('=');
       if (key && valueParts.length > 0) {
-        config[key.trim()] = valueParts.join('=').trim();
+        config[key.trim()] = stripEnvQuotes(valueParts.join('=').trim());
       }
     });
 
