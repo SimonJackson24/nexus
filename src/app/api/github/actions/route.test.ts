@@ -1,0 +1,244 @@
+// Tests for the GitHub actions route (src/app/api/github/actions/route.ts).
+// The acting user for both GET and POST must come from the identity
+// established by the verified session token (the nexus_token cookie), not
+// from a client-supplied x-user-id header: a caller must not be able to read
+// another user's workflow/run data, or trigger/cancel/rerun workflows with
+// another user's GitHub credentials, by changing that header.
+//
+// The route is TypeScript, so it is loaded with Node's built-in type
+// stripping; tests/github-actions-hook.mjs maps 'next/server' to the real
+// module, stubs 'pg', resolves the '@/...' path aliases, replaces
+// '@/lib/auth/middleware' with a stand-in whose requireAuth does NOT stamp
+// the session identity onto request.headers, and replaces
+// '@/lib/github/extended-api' with a recording stand-in so the tests can
+// assert which user id reached each GitHub API call.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { register } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import path from 'node:path';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+register('../../../../../tests/github-actions-hook.mjs', import.meta.url);
+
+// The auth module resolves NEXUS_SECRET_KEY at import time and fails closed.
+const SECRET = 'x7Qm2Rz9Lp4Wv8Nc1Ty6Hb3Kd5Sf0AjU';
+process.env.NEXUS_SECRET_KEY = SECRET;
+
+const routeUrl = pathToFileURL(path.join(here, 'route.ts')).href;
+const authUrl = pathToFileURL(
+  path.join(here, '..', '..', '..', '..', 'lib', 'auth', 'index.ts')
+).href;
+
+// Each import uses a distinct query string so the module is evaluated fresh.
+let importCounter = 0;
+function loadRoute(): Promise<{
+  GET: (request: unknown) => Promise<Response>;
+  POST: (request: unknown) => Promise<Response>;
+}> {
+  importCounter += 1;
+  return import(`${routeUrl}?case=${importCounter}`);
+}
+
+async function makeToken(userId: string): Promise<string> {
+  const auth = (await import(authUrl)) as {
+    createToken: (payload: {
+      userId: string;
+      email: string;
+      isAdmin: boolean;
+    }) => Promise<string>;
+  };
+  return auth.createToken({
+    userId,
+    email: `${userId}@example.com`,
+    isAdmin: false,
+  });
+}
+
+interface GhCall {
+  name: string;
+  args: unknown[];
+}
+
+function resetCalls(): void {
+  (globalThis as Record<string, unknown>).__ghCalls = [];
+}
+
+function recordedCalls(): GhCall[] {
+  return (globalThis as Record<string, unknown>).__ghCalls as GhCall[];
+}
+
+async function makeRequest(
+  method: string,
+  url: string,
+  token: string | null,
+  headerUserId: string | null,
+  body?: unknown
+): Promise<unknown> {
+  const { NextRequest } = (await import('next/server.js')) as {
+    NextRequest: new (
+      input: string,
+      init?: {
+        method?: string;
+        headers?: Record<string, string>;
+        body?: string;
+      }
+    ) => unknown;
+  };
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (token) headers.cookie = `nexus_token=${token}`;
+  if (headerUserId) headers['x-user-id'] = headerUserId;
+  return new NextRequest(url, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+test('GET lists workflows with the session user\'s credentials, ignoring the x-user-id header', async () => {
+  resetCalls();
+  const token = await makeToken('session-user');
+  const { GET } = await loadRoute();
+  const response = await GET(
+    await makeRequest(
+      'GET',
+      'http://localhost/api/github/actions?repo=owner/name',
+      token,
+      'attacker-user'
+    )
+  );
+  assert.equal(response.status, 200);
+  const body = (await response.json()) as { workflows: Array<{ id: number }> };
+  assert.equal(body.workflows.length, 1);
+
+  const calls = recordedCalls();
+  assert.equal(calls.length, 1, 'expected exactly one GitHub API call');
+  assert.equal(calls[0].name, 'listWorkflows');
+  assert.equal(
+    calls[0].args[0],
+    'session-user',
+    'the session user id should be used for the GitHub call'
+  );
+});
+
+test('GET lists workflow runs with the session user\'s credentials', async () => {
+  resetCalls();
+  const token = await makeToken('session-user');
+  const { GET } = await loadRoute();
+  const response = await GET(
+    await makeRequest(
+      'GET',
+      'http://localhost/api/github/actions?repo=owner/name&workflow_id=7',
+      token,
+      'victim-user'
+    )
+  );
+  assert.equal(response.status, 200);
+
+  const calls = recordedCalls();
+  assert.equal(calls.length, 1, 'expected exactly one GitHub API call');
+  assert.equal(calls[0].name, 'listWorkflowRuns');
+  assert.equal(
+    calls[0].args[0],
+    'session-user',
+    'the victim id from the header must not reach the GitHub API'
+  );
+});
+
+test('POST triggers a workflow with the session user\'s credentials', async () => {
+  resetCalls();
+  const token = await makeToken('session-user');
+  const { POST } = await loadRoute();
+  const response = await POST(
+    await makeRequest(
+      'POST',
+      'http://localhost/api/github/actions',
+      token,
+      'attacker-user',
+      { action: 'trigger', repo: 'owner/name', workflow_id: 3, ref: 'main' }
+    )
+  );
+  assert.equal(response.status, 200);
+
+  const calls = recordedCalls();
+  assert.equal(calls.length, 1, 'expected exactly one GitHub API call');
+  assert.equal(calls[0].name, 'triggerWorkflow');
+  assert.equal(
+    calls[0].args[0],
+    'session-user',
+    'the session user id should trigger the workflow'
+  );
+});
+
+test('POST cancels and reruns a workflow run with the session user\'s credentials', async () => {
+  resetCalls();
+  const token = await makeToken('session-user');
+  const { POST } = await loadRoute();
+
+  const cancelResponse = await POST(
+    await makeRequest(
+      'POST',
+      'http://localhost/api/github/actions',
+      token,
+      'victim-user',
+      { action: 'cancel', repo: 'owner/name', run_id: 11 }
+    )
+  );
+  assert.equal(cancelResponse.status, 200);
+
+  const rerunResponse = await POST(
+    await makeRequest(
+      'POST',
+      'http://localhost/api/github/actions',
+      token,
+      'victim-user',
+      { action: 'rerun', repo: 'owner/name', run_id: 11 }
+    )
+  );
+  assert.equal(rerunResponse.status, 200);
+
+  const calls = recordedCalls();
+  assert.equal(calls.length, 2, 'expected one cancel and one rerun call');
+  assert.equal(calls[0].name, 'cancelWorkflowRun');
+  assert.equal(calls[1].name, 'rerunWorkflow');
+  for (const call of calls) {
+    assert.equal(
+      call.args[0],
+      'session-user',
+      `${call.name} should use the session user id, not the header`
+    );
+  }
+});
+
+test('GET rejects when there is no session cookie, even with an x-user-id header', async () => {
+  resetCalls();
+  const { GET } = await loadRoute();
+  const response = await GET(
+    await makeRequest(
+      'GET',
+      'http://localhost/api/github/actions?repo=owner/name',
+      null,
+      'attacker-user'
+    )
+  );
+  assert.equal(response.status, 401);
+  const body = (await response.json()) as { error: string };
+  assert.match(body.error, /authentication required/i);
+  assert.equal(recordedCalls().length, 0, 'no GitHub call should run without a session');
+});
+
+test('POST rejects a forged or malformed token even with an x-user-id header', async () => {
+  resetCalls();
+  const { POST } = await loadRoute();
+  const response = await POST(
+    await makeRequest(
+      'POST',
+      'http://localhost/api/github/actions',
+      'not.a.signed.jwt',
+      'attacker-user',
+      { action: 'trigger', repo: 'owner/name', workflow_id: 3 }
+    )
+  );
+  assert.equal(response.status, 401);
+  assert.equal(recordedCalls().length, 0, 'no GitHub call should run with a forged token');
+});
