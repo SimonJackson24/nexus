@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { requireAuth } from '@/lib/auth/middleware';
+import { requireAuth, getSession } from '@/lib/auth/middleware';
 import { query } from '@/lib/db';
 import { getGitHubAccessToken, syncUserRepos } from '@/lib/github/api-service';
 
@@ -8,14 +8,24 @@ export async function GET(request: NextRequest) {
   const authResponse = await requireAuth(request);
   if (authResponse) return authResponse;
 
-  const userId = request.headers.get('x-user-id');
+  // Take the acting user from the verified session token rather than from a
+  // client-supplied x-user-id header, so a caller cannot read another user's
+  // GitHub repositories and connections by changing that header.
+  const session = await getSession(request);
+  if (!session) {
+    return NextResponse.json(
+      { error: 'Authentication required' },
+      { status: 401 }
+    );
+  }
+  const userId = session.userId;
 
   try {
     const { searchParams } = new URL(request.url);
     const sync = searchParams.get('sync') === 'true';
 
     // Check if user has a GitHub connection
-    const accessToken = await getGitHubAccessToken(userId!);
+    const accessToken = await getGitHubAccessToken(userId);
 
     if (!accessToken) {
       return NextResponse.json({
@@ -33,7 +43,7 @@ export async function GET(request: NextRequest) {
       );
 
       if (connectionResult.rows.length > 0) {
-        await syncUserRepos(userId!, connectionResult.rows[0].id);
+        await syncUserRepos(userId, connectionResult.rows[0].id);
       }
     }
 
@@ -71,7 +81,18 @@ export async function DELETE(request: NextRequest) {
   const authResponse = await requireAuth(request);
   if (authResponse) return authResponse;
 
-  const userId = request.headers.get('x-user-id');
+  // Take the acting user from the verified session token rather than from a
+  // client-supplied x-user-id header, so a caller cannot delete another
+  // user's GitHub connection by spoofing that header to match the victim's id.
+  const session = await getSession(request);
+  if (!session) {
+    return NextResponse.json(
+      { error: 'Authentication required' },
+      { status: 401 }
+    );
+  }
+  const userId = session.userId;
+
   const { searchParams } = new URL(request.url);
   const connectionId = searchParams.get('connection_id');
 
